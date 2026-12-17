@@ -1,0 +1,11 @@
+numpy
+pandas
+pyarrow
+scikit-learn
+torch
+matplotlib
+joblib
+jupyter
+ipykernel
+nbformat
+nbclient
