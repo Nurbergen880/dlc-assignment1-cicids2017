@@ -2,14 +2,14 @@
 # # DLC Assignment 1: Deep learning vs classical models on CIC-IDS2017
 # **Team:** *(fill in names / groups)*   |   **Course:** Deep Learning in Cybersecurity, Astana IT University
 #
-# **Data.** CIC-IDS2017 (Sharafaldin et al., 2018) in the per-day parquet release from Kaggle (`dhoogla/cicids2017`, "no-metadata"): 8 files, 77 flow features + `Label`.
-# Place the eight `.parquet` files in `data/cic/` (file names must start with `Benign-Monday`, `Bruteforce-Tuesday`, `DoS-Wednesday`, `WebAttacks-Thursday`, `Infiltration-Thursday`, `Botnet-Friday`, `Portscan-Friday`, `DDoS-Friday`).
+# **Data.** CIC-IDS2017 (Sharafaldin et al., 2018), `GeneratedLabelledFlows` CSV release: 8 files `*.pcap_ISCX.csv`, 85 columns including Flow ID, IP addresses, ports and Timestamp.
+# Place the eight `.csv` files in `data/cic/`.
 #
-# **Task.** Binary detection: **attack = positive class (minority, about 14%)**, benign = negative. Per-attack-type results are reported in the error analysis.
+# **Task.** Binary detection: **attack = positive class (minority, see A1)**, benign = negative. Per-attack-type results are reported in the error analysis.
 #
 # **Generative AI disclosure:** code and draft text were produced with an AI assistant (Claude, Anthropic). *Student: describe here what you checked, changed and can explain yourself.*
 #
-# **Hardware constraint (documented as the brief requires).** Everything runs on one CPU core with 4 GB RAM. The full dataset is used for auditing and for Validation/Test; to keep model fitting feasible, the three largest classes are down-sampled to 25% **in the training set only** (see "Training subset").
+# **Hardware constraint (documented as the brief requires).** Everything runs on one CPU core with about 3 GB of free RAM. The full dataset is used for auditing and for Validation/Test; to keep model fitting feasible, the three largest classes are down-sampled to 25% **in the training set only** (see "Training subset").
 # %%
 import os, glob, time, random, copy, platform, joblib, json, warnings
 import numpy as np, pandas as pd, matplotlib.pyplot as plt, torch, torch.nn as nn, sklearn
@@ -35,17 +35,38 @@ def cached(name, fn):
 # ## Part A. Data engineering and split audit
 # ### A1. Loading and basic facts
 # %%
-DAY = {"Benign-Monday": "Mon", "Bruteforce-Tuesday": "Tue", "DoS-Wednesday": "Wed", "WebAttacks-Thursday": "Thu-AM",
-       "Infiltration-Thursday": "Thu-PM", "Botnet-Friday": "Fri-AM", "Portscan-Friday": "Fri-PS", "DDoS-Friday": "Fri-DDoS"}
-parts = []
-for path in sorted(glob.glob("data/cic/*.parquet")):
-    d = pd.read_parquet(path); name = os.path.basename(path)
-    d["Label"] = d["Label"].astype(str).str.replace("\ufffd", "-", regex=False).str.replace(" - ", "-", regex=False)
-    d["file"] = [v for k, v in DAY.items() if name.startswith(k)][0]
-    d["row"] = np.arange(len(d), dtype=np.int32)            # original row order inside the capture file
-    parts.append(d)
-df = pd.concat(parts, ignore_index=True); del parts
-FEAT_ALL = [c for c in df.columns if c not in ("Label", "file", "row")]
+DAY = {"Monday": "Mon", "Tuesday": "Tue", "Wednesday": "Wed", "Thursday-WorkingHours-Morning": "Thu-AM",
+       "Thursday-WorkingHours-Afternoon": "Thu-PM", "Friday-WorkingHours-Morning": "Fri-AM",
+       "Friday-WorkingHours-Afternoon-PortScan": "Fri-PS", "Friday-WorkingHours-Afternoon-DDos": "Fri-DDoS"}
+META = ["Flow ID", "Source IP", "Source Port", "Destination IP", "Destination Port", "Timestamp"]
+
+def read_day(path):
+    day = [v for k, v in DAY.items() if os.path.basename(path).startswith(k)][0]
+    chunks = []
+    for c in pd.read_csv(path, encoding="latin-1", skipinitialspace=True, chunksize=100000, low_memory=False):
+        c.columns = c.columns.str.strip()
+        c = c.dropna(subset=["Label"])                                  # the Thursday-morning file ends with empty rows
+        if not len(c): continue
+        num = [k for k in c.columns if k not in META + ["Label"]]
+        c[num] = c[num].apply(pd.to_numeric, errors="coerce").astype("float32")
+        c["sid"] = pd.util.hash_pandas_object(day + "|" + c["Flow ID"].astype(str), index=False).to_numpy()
+        # Timestamp is day/month/year on a 12-hour clock without AM/PM; capture ran about 08:00-17:00
+        hm = c["Timestamp"].str.extract(r" (\d+):(\d+)").astype(int)
+        c["minute"] = ((hm[0] + np.where(hm[0] < 8, 12, 0)) * 60 + hm[1]).astype("int16")
+        c["Label"] = c["Label"].str.replace(r"[^A-Za-z0-9 \-]+", "-", regex=True).str.replace(" - ", "-", regex=False).astype("category")
+        chunks.append(c.drop(columns=META))
+    d = pd.concat(chunks, ignore_index=True); d["Label"] = d["Label"].astype(str).astype("category"); d["file"] = day
+    return d
+
+def load_all():
+    parts = [read_day(p) for p in sorted(glob.glob("data/cic/*.csv"))]
+    d = pd.concat(parts, ignore_index=True); del parts
+    d["Label"] = d["Label"].astype(str).astype("category"); d["file"] = d["file"].astype("category")
+    return d
+
+df = cached("raw_table", load_all)
+df["Label"] = df.Label.astype(str); df["file"] = df.file.astype(str)
+FEAT_ALL = [c for c in df.columns if c not in ("Label", "file", "sid", "minute")]
 print("shape:", df.shape, "| features:", len(FEAT_ALL), "| memory: %.0f MB" % (df.memory_usage().sum() / 1e6))
 print(df.groupby("file", sort=False).size().rename("flows").to_frame().T.to_string())
 cls = df.Label.value_counts(); print(pd.DataFrame({"flows": cls, "share %": (cls / len(df) * 100).round(3)}).to_string())
@@ -53,30 +74,36 @@ print(pd.crosstab(df.Label, df.file).loc[cls.index].to_string())
 # %% [markdown]
 # ### A2. Quality audit
 # %%
-X = df[FEAT_ALL]
-n_nan = int(X.isna().sum().sum()); n_inf = int(sum(np.isinf(X[c]).sum() for c in X if X[c].dtype.kind == "f"))
+n_nan = int(sum(df[c].isna().sum() for c in FEAT_ALL)); n_inf = int(sum(np.isinf(df[c].to_numpy()).sum() for c in FEAT_ALL))
 print("NaN:", n_nan, "| +/-Inf:", n_inf)
-print("negative values in columns that should not be negative:")
-neg = (X < 0).sum(); print(neg[neg > 0].to_string())
-const = [c for c in FEAT_ALL if X[c].nunique() <= 1]
-near = [c for c in FEAT_ALL if c not in const and X[c].value_counts(normalize=True).iloc[0] >= .999]
+print("columns with NaN/Inf:", {c: int((~np.isfinite(df[c].to_numpy())).sum()) for c in FEAT_ALL if not np.isfinite(df[c].to_numpy()).all()})
+neg = pd.Series({c: int((df[c] < 0).sum()) for c in FEAT_ALL}); print("negative values:"); print(neg[neg > 0].to_string())
+const = [c for c in FEAT_ALL if df[c].nunique() <= 1]
+near = [c for c in FEAT_ALL if c not in const and df[c].value_counts(normalize=True).iloc[0] >= .999]
 print("constant columns (", len(const), "):", const); print("near-constant (mode >= 99.9%):", near)
 groups = {}
-for c in FEAT_ALL: groups.setdefault(pd.util.hash_array(X[c].to_numpy().astype("float64")).sum(), []).append(c)
+for c in FEAT_ALL: groups.setdefault(pd.util.hash_array(df[c].to_numpy()).sum(), []).append(c)
 ident = [v for v in groups.values() if len(v) > 1]; print("identical columns:", ident)
-dup = df.duplicated(FEAT_ALL + ["Label"]); dupf = df.duplicated(FEAT_ALL)
-print("exact duplicate rows (features + label):", int(dup.sum()), "| by class:", df[dup].Label.value_counts().to_dict())
-print("duplicates inside the same file:", int(df.duplicated(FEAT_ALL + ["Label", "file"]).sum()), "| duplicates across different files:", int(dup.sum()))
+def row_hash(cols):
+    h = np.zeros(len(df), dtype=np.uint64)
+    for c in cols: h = h * np.uint64(1099511628211) ^ pd.util.hash_array(df[c].to_numpy())
+    return h
+hf = row_hash(FEAT_ALL); hl = hf * np.uint64(1099511628211) ^ pd.util.hash_array(df.Label.to_numpy(dtype=object))
+dupf = pd.Series(hf).duplicated().to_numpy(); dup = pd.Series(hl).duplicated().to_numpy()
+same_file = pd.DataFrame({"h": hl, "f": df.file.to_numpy()}).duplicated().to_numpy()
+print("exact duplicate flows (features + label):", int(dup.sum()), "| by class:", df.Label[dup].value_counts().to_dict())
+print("  repeated inside one file:", int(same_file.sum()), "| additional repeats across files:", int(dup.sum() - same_file.sum()))
 print("same features but different label (conflicting):", int(dupf.sum() - dup.sum()))
 # %% [markdown]
-# **Reading.** The release is already free of NaN/Inf and of duplicates *inside* a file, but 100% of the remaining duplicates are benign flows repeated across different days.
-# With a day-based or segment-based split they would leak straight from Train to Test, so they are removed before splitting (keep first copy).
-# Negative `Init Win Bytes` (-1) means "no value" in CICFlowMeter, the few negative durations/IATs are known CICFlowMeter artefacts; both are kept as raw values and handled by the signed-log transform.
+# **Reading.** NaN/Inf come from the rate columns (zero-duration flows) and are turned into missing values, imputed with the Train median. Duplicate flows (identical features and label) are removed before splitting, keeping the first copy, so the same vector cannot sit in both Train and Test.
+# Negative values such as `Init_Win_bytes = -1` are CICFlowMeter conventions or artefacts and are kept.
 # ### A3. Identifier / leakage audit
-# This release has **no** Flow ID, IP, port or timestamp columns, so there are no identifier columns to drop. `file` (capture day) and `row` (position in the capture) are kept only as split metadata and are never given to a model.
+# **Dropped as identifiers (not loaded into the feature table):** Flow ID, Source IP, Destination IP, Source Port, Destination Port, Timestamp.
+# In this testbed the attackers and victims have fixed IP addresses and attacks run in fixed time windows, so these columns would give the answer away. Destination Port is dropped because many attacks target a single service.
+# Flow ID and Timestamp are used **only** as split keys (`sid` = day + Flow ID, `minute`) and never reach a model. `Protocol` is kept.
 # %%
 import gc
-del X, groups; df = df[~dup].reset_index(drop=True); gc.collect(); print("after de-duplication:", df.shape)
+del groups, hf, hl, dupf, same_file; df = df[~dup].reset_index(drop=True); gc.collect(); del dup; gc.collect(); print("after de-duplication:", df.shape)
 DROP_IDENT = {c: "identical to another kept column" for grp in ident for c in grp[1:]}
 DROP_CONST = {c: "constant (zero variance)" for c in const}
 DROPPED = {**DROP_CONST, **{k: v for k, v in DROP_IDENT.items() if k not in DROP_CONST}}
@@ -87,7 +114,7 @@ print("KEEP", len(FEATURES), "features")
 # **Leakage vector 1: capture-session fingerprint.** If *benign* flows from different days can be told apart, the features encode capture conditions and not only behaviour.
 # Test: benign-only classifier, Monday vs. other days, trained on 30k flows per side (ROC AUC on held-out flows; 0.5 = no fingerprint).
 # %%
-ben = df[df.Label == "Benign"]
+ben = df[df.Label == "BENIGN"]
 a = ben[ben.file == "Mon"].sample(40000, random_state=SEED); b = ben[ben.file != "Mon"].sample(40000, random_state=SEED)
 fp = pd.concat([a, b]); yfp = (fp.file != "Mon").astype(int).to_numpy(); idx = np.random.RandomState(SEED).permutation(len(fp)); cut = 60000
 m = HistGradientBoostingClassifier(max_iter=100, random_state=SEED).fit(fp[FEATURES].iloc[idx[:cut]], yfp[idx[:cut]])
@@ -96,45 +123,54 @@ del ben, a, b, fp, m; gc.collect()
 # %% [markdown]
 # **Leakage vector 2: single features that almost solve the task** (ROC AUC on the whole table, before splitting; this is only a screening step and no threshold or parameter is derived from it).
 # %%
-yall = (df.Label != "Benign").astype(int).to_numpy()
-sc = pd.Series({c: roc_auc_score(yall, df[c].to_numpy(dtype="float64")) for c in FEATURES}); st = (sc - .5).abs() + .5
+yall = (df.Label != "BENIGN").astype(int).to_numpy()
+sc = pd.Series({c: roc_auc_score(yall, np.nan_to_num(df[c].to_numpy(dtype="float64"), nan=0, posinf=1e12)) for c in FEATURES}); st = (sc - .5).abs() + .5
 print(pd.DataFrame({"auc": sc, "strength": st}).sort_values("strength", ascending=False).head(8).round(3).to_string())
 # %% [markdown]
 # ### A4. Leak-free split
-# Without timestamps, rows cannot be ordered globally, but **row order inside each capture file is chronological** (attack flows are interleaved with background traffic in time order).
-# Each file is cut into **segments of 500 consecutive flows** (the *group key* `file:segment`). Whole segments are assigned to Train / Validation / Test with
-# `StratifiedGroupKFold(20 folds)`: 14 folds Train (70%), 3 Validation (15%), 3 Test (15%). Rows of one segment never appear in two splits, and the stratification keeps every attack type spread over the splits as far as the grouping allows.
+# The **group key** is `day:minute` taken from Timestamp: all flows that started in the same minute go to the same split. Whole minutes are assigned with `StratifiedGroupKFold(20 folds)`: 14 Train, 3 Validation, 3 Test.
+# A **session** is a chain of flows with the same day and Flow ID with no gap longer than one minute (a later reuse of the same ports is a new connection). A session that has flows in Train is deleted from Validation and Test; one with flows in Validation is deleted from Test.
+# (Treating every repeat of a Flow ID during a whole day as one session was tried first: attack tools reuse ports, and all DoS flows disappeared from Validation and Test.)
 # %%
-SEG = 500
-df["group"] = (df.file.astype(str) + ":" + (df.row // SEG).astype(str)).astype("category")
+df["group"] = (df.file + ":" + df.minute.astype(str)).astype("category")
 ylab = df.Label.astype("category").cat.codes.to_numpy()
-fold = np.full(len(df), -1)
+fold = np.full(len(df), -1, dtype=np.int8)
 for k, (_, te_idx) in enumerate(StratifiedGroupKFold(20, shuffle=True, random_state=SEED).split(np.zeros(len(df)), ylab, df.group.cat.codes.to_numpy())): fold[te_idx] = k
-df["split"] = np.where(fold < 3, "test", np.where(fold < 6, "val", "train"))
-G = {s: set(df.group[df.split == s]) for s in ["train", "val", "test"]}
-assert not (G["train"] & G["val"]) and not (G["train"] & G["test"]) and not (G["val"] & G["test"])
-print("group keys:", {s: len(v) for s, v in G.items()}, "| overlap between any two splits: 0 (asserted)")
+split = np.where(fold < 3, "test", np.where(fold < 6, "val", "train"))
+o = np.lexsort((df.minute.to_numpy(), df.sid.to_numpy()))
+s_, m_ = df.sid.to_numpy()[o], df.minute.to_numpy()[o].astype(int)
+sid = np.empty(len(df), np.int32); sid[o] = np.cumsum(np.r_[True, (s_[1:] != s_[:-1]) | (np.diff(m_) > 1)])
+df["session"] = sid; del o, s_, m_
+leak_va = (split == "val") & np.isin(sid, sid[split == "train"])
+leak_te = (split == "test") & np.isin(sid, sid[(split == "train") | (split == "val")])
+print("flows removed because their session is already in an earlier split: val", int(leak_va.sum()), "| test", int(leak_te.sum()))
+print("removed by class:", pd.Series(df.Label.to_numpy()[leak_va | leak_te]).value_counts().to_dict())
+keep = ~(leak_va | leak_te); df = df[keep].reset_index(drop=True); df["split"] = split[keep]
+del keep, leak_va, leak_te, fold, sid; gc.collect()
+for key in ["group", "session"]:
+    G = {s: set(df[key][df.split == s]) for s in ["train", "val", "test"]}
+    assert not (G["train"] & G["val"]) and not (G["train"] & G["test"]) and not (G["val"] & G["test"])
+    print(key, "keys per split:", {s: len(v) for s, v in G.items()}, "| overlap: 0 (asserted)")
+del G
 print(df.split.value_counts(normalize=True).round(3).to_dict())
 tab = pd.crosstab(df.Label, df.split)[["train", "val", "test"]]; tab["train %"] = (tab.train / tab.sum(1) * 100).round(1)
 print(tab.loc[cls.index].to_string())
-print("attack share per split:", df.groupby("split").apply(lambda d: round(float((d.Label != "Benign").mean()), 4)).to_dict())
-dtr = set(pd.util.hash_pandas_object(df.loc[df.split == "train", FEATURES], index=False))
-print("test rows whose feature vector also occurs in Train:", int(pd.util.hash_pandas_object(df.loc[df.split == "test", FEATURES], index=False).isin(dtr).sum()))
-del dtr; gc.collect()
+print("attack share per split:", {s: round(float((df.Label[df.split == s] != "BENIGN").mean()), 4) for s in ["train", "val", "test"]})
+htr = row_hash(FEATURES)
+print("test rows whose feature vector also occurs in Train:", int(np.isin(htr[df.split.to_numpy() == "test"], htr[df.split.to_numpy() == "train"]).sum()))
+del htr; gc.collect()
 # %% [markdown]
-# Segment size was chosen by looking at class counts only (500 gave the best coverage of rare classes; 2,000 left e.g. DoS Slowhttptest out of Test). **The rarest classes remain tiny:** Heartbleed (11 flows) is 5 / 0 / 6 over Train / Validation / Test, Web SQL-injection (21 flows) is 11 / 8 / 2, Infiltration (36 flows) is 24 / 6 / 6. Results for these classes are anecdotal.
-#
-# **Reading.** Splits are close to 70/15/15 for every class. A neighbouring segment can still belong to the same attack burst, so Test is easier than a truly new attack campaign;
-# this is why two stress tests with **whole held-out days/families** follow in Part D.
+# **Reading.** Minute groups and sessions do not cross splits. All Web SQL-injection flows fall into Validation/Test, so this class is never seen in training. The session rule shrinks Validation and Test, more for some classes than for others (table above), so the shares are not exactly 70/15/15.
+# Neighbouring minutes can still belong to the same attack burst, so Test is easier than a truly new campaign; this is why two stress tests with **whole held-out days/families** follow in Part D.
 # ### A5. Training subset and preprocessing (fitted on Train only)
 # %%
-big = ["Benign", "DoS Hulk", "DDoS"]
+big = ["BENIGN", "DoS Hulk", "DDoS"]
 def subset_mask(labels, frac=.25):
-    """Keep every flow of the small classes and a random 25% of Benign / DoS Hulk / DDoS (fixed seed)."""
+    """Keep every flow of the small classes and a random 25% of BENIGN / DoS Hulk / DDoS (fixed seed)."""
     return ~np.isin(labels, big) | (np.random.RandomState(SEED).rand(len(labels)) < frac)
 
 tr = df[df.split == "train"]; tr = tr[subset_mask(tr.Label.to_numpy())]; va = df[df.split == "val"]; te = df[df.split == "test"]
-print("Train rows:", (df.split == "train").sum(), "-> fit subset:", len(tr), "| attack share in fit subset: %.3f" % (tr.Label != "Benign").mean())
+print("Train rows:", (df.split == "train").sum(), "-> fit subset:", len(tr), "| attack share in fit subset: %.3f" % (tr.Label != "BENIGN").mean())
 
 def feat(d):
     M = d[FEATURES].to_numpy(dtype="float64"); M[~np.isfinite(M)] = np.nan
@@ -146,15 +182,18 @@ def fit_prep(train):
 
 prep = fit_prep(tr)
 Xtr, Xva, Xte = prep(tr), prep(va), prep(te)
-ytr, yva, yte = [(d.Label != "Benign").astype(int).to_numpy() for d in (tr, va, te)]
+ytr, yva, yte = [(d.Label != "BENIGN").astype(int).to_numpy() for d in (tr, va, te)]
 print(Xtr.shape, Xva.shape, Xte.shape)
 # compact copy of all flows (signed-log, float32) for the stress tests; raw feature columns of `df` are then released
-FR = np.vstack([feat(df.iloc[i:i + 300000]).astype(np.float32) for i in range(0, len(df), 300000)])
 meta = df[["Label", "file", "split"]].copy(); meta["Label"] = meta.Label.astype(str); meta["file"] = meta.file.astype(str)
-del df, va; gc.collect(); print("feature matrix for stress tests:", FR.shape, FR.dtype)
+del va; gc.collect()
+FR = np.empty((len(df), len(FEATURES)), dtype=np.float32)
+for j, c in enumerate(FEATURES):                                        # column by column to stay within memory
+    v = df.pop(c).to_numpy(dtype="float64"); v[~np.isfinite(v)] = np.nan; FR[:, j] = np.sign(v) * np.log1p(np.abs(v))
+del df, v; gc.collect(); print("feature matrix for stress tests:", FR.shape, FR.dtype)
 # %% [markdown]
 # ## Metrics and operating threshold (identical rule for every model)
-# Positive class = attack. Threshold = the value that gives the **highest Validation recall with Validation FPR ≤ 1%** (a 5% budget would mean about 14,000 false alarms on this Test set); it is then locked for Test and for the stress tests.
+# Positive class = attack. Threshold = the value that gives the **highest Validation recall with Validation FPR ≤ 1%** (a 5% budget would mean about 12,700 false alarms on this Test set); it is then locked for Test and for the stress tests.
 # %%
 def pick_threshold(y, p, max_fpr=.01):
     neg = np.sort(p[y == 0]); k = int(np.floor(max_fpr * len(neg)))
@@ -194,7 +233,7 @@ rf_m, rf_p, rf_s = tune("RandomForest", make_rf, [{"max_depth": d, "min_samples_
 hg_m, hg_p, hg_s = tune("HistGB", make_hgb, [{"learning_rate": r, "min_samples_leaf": l} for r in [.05, .15] for l in [20, 200]])
 # %% [markdown]
 # ## Part C. PyTorch MLP
-# Architecture: `Linear(69→128)` → 2 **residual blocks** (BatchNorm1d → GELU → Dropout(0.2) → Linear) → BatchNorm → GELU → `Linear(128→1)`.
+# Architecture: `Linear(d→128)` → 2 **residual blocks** (BatchNorm1d → GELU → Dropout(0.2) → Linear) → BatchNorm → GELU → `Linear(128→1)`.
 # *Justification:* flow features after signed-log scaling still have strongly correlated groups (packet counts, IATs, lengths); the identity path lets each block learn a correction to the previous representation, which keeps optimisation stable with BatchNorm and Dropout.
 # Loss: `BCEWithLogitsLoss(pos_weight = n_benign / n_attack)` or focal loss (γ=2). Optimiser AdamW + cosine annealing. Early stopping on Validation PR-AUC (patience 5) with restoration of the best checkpoint.
 # %%
@@ -302,13 +341,14 @@ def shift_run(tag, tr_mask, va_mask, ev_mask):
     ia = np.flatnonzero(tr_mask); ia = ia[subset_mask(LAB[ia])]; iv, ie = np.flatnonzero(va_mask), np.flatnonzero(ev_mask)
     imp = SimpleImputer(strategy="median").fit(FR[ia]); sc = StandardScaler().fit(imp.transform(FR[ia]))
     pr = lambda i: sc.transform(imp.transform(FR[i])).astype(np.float32)
-    A, V, E = pr(ia), pr(iv), pr(ie); ya, yv, ye = [(LAB[i] != "Benign").astype(int) for i in (ia, iv, ie)]
-    def run():
-        out = {}
-        for n, mk, p in [("LogReg", make_lr, lr_p), ("RandomForest", make_rf, rf_p), ("HistGB", make_hgb, hg_p)]:
-            m = mk(**p).fit(A, ya); out[n] = (proba(m, V), proba(m, E))
-        m = train_mlp(A, ya, V, yv, **CFG)[0]; out["MLP"] = (predict(m, V), predict(m, E)); return out
-    out = cached("shift_" + tag, run); rows = []
+    A, V, E = pr(ia), pr(iv), pr(ie); ya, yv, ye = [(LAB[i] != "BENIGN").astype(int) for i in (ia, iv, ie)]
+    def fit_one(mk, p):
+        m = mk(**p).fit(A, ya); return proba(m, V), proba(m, E)
+    def fit_mlp():
+        m = train_mlp(A, ya, V, yv, **CFG)[0]; return predict(m, V), predict(m, E)
+    out = {n: cached(f"shift_{tag}_{n}", lambda: fit_one(mk, p)) for n, mk, p in [("LogReg", make_lr, lr_p), ("RandomForest", make_rf, rf_p), ("HistGB", make_hgb, hg_p)]}
+    out["MLP"] = cached(f"shift_{tag}_MLP", fit_mlp)
+    rows = []
     for n, (pv_, pe_) in out.items():
         t = pick_threshold(yv, pv_); r = metrics(ye, pe_, t); by = pd.Series(pe_ >= t).groupby(LAB[ie]).mean()
         rows.append({"model": n, **{k: r[k] for k in ["PR-AUC", "Precision", "Recall", "Macro F1", "FPR"]}, **{f"flag {k}": by[k] for k in by.index}})
@@ -336,7 +376,7 @@ t = te.reset_index(drop=True); y = yte
 rec = pd.DataFrame({n: pd.Series(H[n]).groupby(t.Label).mean() for n in H}); rec.insert(0, "test flows", t.Label.value_counts())
 print("Share of Test flows flagged, by class (for Benign this is the FPR; for attacks it is recall)"); print(rec.loc[cls.index].round(3).to_string())
 # %%
-atk_tr = tr[tr.Label != "Benign"][FEATURES].median(); ben_tr = tr[tr.Label == "Benign"][FEATURES].median(); sd_b = tr[tr.Label == "Benign"][FEATURES].std() + 1e-9
+atk_tr = tr[tr.Label != "BENIGN"][FEATURES].median(); ben_tr = tr[tr.Label == "BENIGN"][FEATURES].median(); sd_b = tr[tr.Label == "BENIGN"][FEATURES].std() + 1e-9
 def show(title, mask, order, pick="median"):
     i = np.flatnonzero(mask); print(f"\n=== {title}: {len(i)} flows ===")
     if not len(i): return
@@ -352,26 +392,30 @@ show("Case 3: MLP and RandomForest disagree", H["MLP"] != H["RandomForest"], P["
 dis = H["MLP"] != H["RandomForest"]; print("\ndisagreements:", int(dis.sum()), "| by true label:", t.Label[dis].value_counts().head(6).to_dict(), "| MLP right in", int((H["MLP"][dis] == y[dis]).sum()))
 # %% [markdown]
 # ## Discussion
-# **Test split.** The three non-linear models are at the ceiling: PR-AUC 0.9992-0.9999 and recall 0.997-0.9996 at about 1% FPR (the locked Validation rule). HistGB is best by a very small margin; the MLP is about 0.0007 lower in PR-AUC.
-# Logistic Regression is clearly weaker (PR-AUC about 0.967, recall 0.87), so attack and benign flows are not linearly separable in this feature space.
-# Precision is about 0.94-0.95 for every model, which follows from the rule and the prior: 1% of roughly 284k benign test flows is about 2,850 false alarms against about 50k attacks.
-# The gaps among the three strong models are too small to rank them, because neighbouring segments often belong to the same attack burst (see A4); this split mostly tests memorisation of known attack types.
-# Compute: Logistic Regression is cheapest by far; the MLP is the slowest to train (and its time varies with the epoch at which early stopping fires, hence the large std) with 42,113 trainable parameters; its inference cost is of the same order as Random Forest and lower than HistGB in this single-core setting. Timings differ between machines and runs.
+# **Test split.** HistGB (PR-AUC 0.9998, recall 0.9995), Random Forest (0.9996, 0.998) and the MLP (0.9992, 0.995) are all near the ceiling at 0.8-0.9% FPR. The MLP does **not** beat the tree ensembles.
+# Logistic Regression is clearly weaker (PR-AUC 0.908, recall 0.69), so the classes are not linearly separable in this feature space; it flags no Bot, web-attack or Infiltration flows.
+# Differences among the three strong models are very small, and neighbouring minutes can share one attack burst, so this split mostly measures recognition of known attack types.
+# Compute: Logistic Regression is cheapest; the MLP (42,113 parameters) is the slowest to train (about 105 s against about 20 s for the trees) but its inference is faster than Random Forest and HistGB on this machine.
 #
-# **Stress test 1, unseen day (Friday removed from training).** Every model degrades: PR-AUC falls to 0.84-0.89 and recall to 0.42-0.65. **Bot is never detected** by any model, PortScan only partly (18-51%) and DDoS 43-66%.
-# Trees keep the most recall; the MLP loses the most recall (0.42) but also has the lowest FPR (0.9%), while Random Forest's FPR rises to 4%. Friday's benign traffic differs from Monday-Thursday, which is consistent with the day fingerprint found in A3 (AUC 0.76), and the 1% budget chosen on older days does not carry over. No model is robust; the ranking depends on whether recall or false alarms matter more. These are single-seed results.
+# **Stress test 1, unseen day (Friday).** All models degrade. PR-AUC: Random Forest 0.858, HistGB 0.842, MLP 0.776, LogReg 0.750. Recall: HistGB 0.655, Random Forest 0.626, MLP 0.306, LogReg 0.212.
+# No model detects Bot. The MLP has the lowest FPR (1.2%) of the four but misses most DDoS and PortScan flows; Random Forest raises the most false alarms (4.8%).
+# The day fingerprint found in A3 (ROC AUC 0.758) suggests that Friday's benign traffic differs from other days, so a threshold chosen on older days need not keep 1% FPR.
 #
-# **Stress test 2, unseen attack family (DoS removed from training).** HistGB and Random Forest keep PR-AUC 0.94-0.95 and recall 0.61-0.67, the MLP drops to PR-AUC 0.72 and recall 0.32, Logistic Regression to 0.54 and 0.05. Inside the family, HistGB flags 87% of GoldenEye, the MLP 37%, and the MLP almost never flags the slow attacks (Slowloris 3%, Slowhttptest 0.1%).
-# A possible explanation, **not tested here**: trees cut on single features such as packet rates or flag counts that other attacks seen in training share with DoS, while the MLP draws a smooth boundary around the attack types it was trained on. Feature ablations would be needed to confirm this. Heartbleed (6 test flows) is missed by all models in this test.
+# **Stress test 2, unseen attack family (DoS).** Random Forest keeps PR-AUC 0.968 and HistGB 0.937, the MLP falls to 0.853 and LogReg to 0.641. Recall: HistGB 0.728, Random Forest 0.643, MLP 0.417, LogReg 0.053.
+# Slow attacks are the hardest: Slowhttptest is flagged at most 12% of the time. A possible reason, **not tested here**, is that they look like ordinary long connections, while GoldenEye and Hulk share traffic patterns with attacks seen in training.
+# Both stress tests use one seed.
 #
-# **Error analysis.**
-# *Case 1 (rare attack missed as benign).* A Web SQL-injection flow: MLP score 0.161 (threshold 0.193), RandomForest 0.553, HistGB 0.901. With only 11 training flows of this class the MLP has little to learn from; the flow's most unusual features are URG and ACK flags set, zero average packet size and a very high backward packet rate. A likely reason the trees catch it is that a few single-feature thresholds can isolate such flows, but which feature drives the miss was not tested. In the class table the MLP recovers 0 of 2 SQL-injection test flows, the trees 2 of 2, but with n = 2 this is only an illustration.
-# *Case 2 (benign false alarm).* The highest-volume benign flow flagged by the MLP has 3,000,000 packets/s and zero average packet size, i.e. a tiny exchange lasting about a microsecond. Such flows look like scan/flood traffic (many tiny flows at extreme rate) in the attack classes, and RandomForest and HistGB flag this flow too; only the linear model does not. In this case it is the extreme packet rate, not the byte volume, that triggers the alarm (one example; no systematic count was made).
-# *Case 3 (MLP and Random Forest disagree).* They disagree on 3,726 test flows, 3,644 of them benign; the MLP is right in about 46% of the disagreements, so neither model is better there. A typical case is a benign Monday flow with 285,714 packets/s and 9-byte average packet size: MLP score 0.199 against a threshold of 0.193, Random Forest 0.046 against 0.101. Both scores are close to their thresholds, so these are borderline cases where a smooth boundary on log-scaled features and axis-aligned splits fall on different sides.
-# Class table: Logistic Regression misses most web attacks, Bot and SSH-Patator (recall 0.00-0.06); the MLP is weaker than the trees on Web brute force (0.92 vs 1.00) and Bot (0.89 vs 0.97-0.99); Infiltration (5 of 6) is caught by all non-linear models.
+# **Error analysis** (Test, seed 42).
+# *Case 1, rare attack missed.* A Bot flow: MLP score 0.232 against a threshold of 0.236, while Random Forest and HistGB catch it. The flow has tiny packets (average size 9 bytes) with URG and ACK flags set, unlike the typical attack flow in training (median size 800 bytes).
+# *Case 2, benign false alarm.* A Thursday benign flow with the same shape (9-byte average size, URG and ACK) gets MLP score 0.274 and is also flagged by Random Forest.
+# *Case 3, disagreement.* A Wednesday benign flow of the same shape: the MLP flags it (0.247), Random Forest does not (0.085). MLP and Random Forest disagree on 2,801 flows, 2,635 of them benign; the MLP is right in 43%.
+# Cases 1-3 show that some Bot and benign flows are very close in these features, so small changes of score around the threshold decide the outcome.
 #
 # ## Limitations
-# Segments of 500 flows from the same attack burst can fall in different splits, so the main Test score is optimistic; training uses a 25% sample of the three largest classes; binary labels hide per-family behaviour (only seen in the class table); the rarest classes have fewer than 10 test flows; benign traffic comes from one lab network and differs by day (A3); CIC-IDS2017 has documented labelling problems (Engelen et al., 2021) that this work does not correct.
+# Validation and Test are smaller than 15% (session purge); Web SQL Injection has no training flows; Infiltration and Heartbleed have only a few flows, so their results are anecdotal.
+# Removing identifiers makes many PortScan flows identical, and de-duplication leaves only about 2,000 of 158,930.
+# Timestamps have minute precision for most files, so session boundaries are approximate. A few Test flows (67) share a feature vector with a Train flow.
+# Training uses a 25% sample of BENIGN, DoS Hulk and DDoS. CIC-IDS2017 has documented labelling problems (Engelen et al., 2021) that are not corrected here.
 #
 # ## References
 # Sharafaldin I., Habibi Lashkari A., Ghorbani A. A. Toward generating a new intrusion detection dataset and intrusion traffic characterization. ICISSP 2018.

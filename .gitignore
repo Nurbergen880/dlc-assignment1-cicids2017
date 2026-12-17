@@ -1,6 +1,6 @@
 cache/
 __pycache__/
 *.log
-data/cic/*.parquet
+data/cic/*.csv
 ex.py
 mk.py
