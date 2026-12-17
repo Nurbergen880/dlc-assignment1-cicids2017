@@ -100,7 +100,7 @@ print("same features but different label (conflicting):", int(dupf.sum() - dup.s
 # ### A3. Identifier / leakage audit
 # **Dropped as identifiers (not loaded into the feature table):** Flow ID, Source IP, Destination IP, Source Port, Destination Port, Timestamp.
 # In this testbed the attackers and victims have fixed IP addresses and attacks run in fixed time windows, so these columns would give the answer away. Destination Port is dropped because many attacks target a single service.
-# Flow ID and Timestamp are used **only** as split keys (`sid` = day + Flow ID, `minute`) and never reach a model. `Protocol` is kept.
+# Flow ID and Timestamp are used **only** as split keys (`group` = day:minute and `session`, built from day + Flow ID + time) and never reach a model. `Protocol` is kept.
 # %%
 import gc
 del groups, hf, hl, dupf, same_file; df = df[~dup].reset_index(drop=True); gc.collect(); del dup; gc.collect(); print("after de-duplication:", df.shape)
@@ -399,7 +399,7 @@ dis = H["MLP"] != H["RandomForest"]; print("\ndisagreements:", int(dis.sum()), "
 #
 # **Stress test 1, unseen day (Friday).** All models degrade. PR-AUC: Random Forest 0.858, HistGB 0.842, MLP 0.776, LogReg 0.750. Recall: HistGB 0.655, Random Forest 0.626, MLP 0.306, LogReg 0.212.
 # No model detects Bot. The MLP has the lowest FPR (1.2%) of the four but misses most DDoS and PortScan flows; Random Forest raises the most false alarms (4.8%).
-# The day fingerprint found in A3 (ROC AUC 0.758) suggests that Friday's benign traffic differs from other days, so a threshold chosen on older days need not keep 1% FPR.
+# A3 showed that Monday's benign traffic can partly be told apart from other days (ROC AUC 0.758). Friday was not tested separately, but a similar day-to-day difference may explain why the 1% FPR target is not kept.
 #
 # **Stress test 2, unseen attack family (DoS).** Random Forest keeps PR-AUC 0.968 and HistGB 0.937, the MLP falls to 0.853 and LogReg to 0.641. Recall: HistGB 0.728, Random Forest 0.643, MLP 0.417, LogReg 0.053.
 # Slow attacks are the hardest: Slowhttptest is flagged at most 12% of the time. A possible reason, **not tested here**, is that they look like ordinary long connections, while GoldenEye and Hulk share traffic patterns with attacks seen in training.
